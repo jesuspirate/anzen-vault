@@ -22,6 +22,9 @@ pub struct HotWallet {
 /// Leftovers smaller than this stay on the phone: returning them would cost a fee for little.
 pub const MIN_LEFTOVER_RETURN_SATS: u64 = 10_000;
 
+// bdk_wallet 3.2 deprecates signing with keys held by the wallet. The behaviour is unchanged, and
+// moving to caller-owned signers needs its own reviewed change.
+#[allow(deprecated)]
 impl HotWallet {
     pub fn open_or_create(data_dir: &Path) -> Result<Self> {
         let keys = load_device_keys(data_dir, PHONE_DEVICE_FILE)?;
@@ -264,6 +267,10 @@ impl HotWallet {
             witness_utxo: Some(anchor.clone()),
             ..Default::default()
         };
+        // BDK drops an unconfirmed spend of this wallet's coins when it cannot verify the signature,
+        // and a taproot signature covers every input. Record the anchor so the next sync can verify
+        // this child instead of treating the coins it spends as still available.
+        self.wallet.insert_txout(outpoint, anchor.clone());
         let change_script = self.next_change_address()?.script_pubkey();
         let mut builder = self.wallet.build_tx();
         // P2A is spent with an empty witness: only the zero-length item count.
@@ -442,5 +449,102 @@ mod tests {
         initialize(dir.path()).unwrap();
         let mut hot = HotWallet::open_or_create(dir.path()).unwrap();
         assert!(hot.build_payment(ScriptBuf::new(), 0).is_err());
+    }
+
+    /// A transaction with no wallet inputs that pays `outputs`.
+    fn external_transaction(outputs: Vec<bitcoin::TxOut>) -> Transaction {
+        Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn {
+                previous_output: OutPoint::new(bitcoin::hashes::Hash::all_zeros(), 7),
+                ..Default::default()
+            }],
+            output: outputs,
+        }
+    }
+
+    fn pay(script_pubkey: ScriptBuf, sats: u64) -> bitcoin::TxOut {
+        bitcoin::TxOut {
+            value: Amount::from_sat(sats),
+            script_pubkey,
+        }
+    }
+
+    /// What an Electrum sync that found `transaction` in the mempool applies.
+    fn mempool_update(transaction: &Transaction, seen_at: u64) -> bdk_wallet::Update {
+        let mut update = bdk_wallet::Update::default();
+        update.tx_update.txs.push(transaction.clone().into());
+        update
+            .tx_update
+            .seen_ats
+            .insert((transaction.compute_txid(), seen_at));
+        update
+    }
+
+    #[test]
+    fn a_forged_unconfirmed_spend_from_the_chain_server_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        initialize(dir.path()).unwrap();
+        let mut hot = HotWallet::open_or_create(dir.path()).unwrap();
+        let receive = hot.next_receive_address().unwrap().script_pubkey();
+        let funding = external_transaction(vec![pay(receive, 100_000)]);
+        let coin = OutPoint::new(funding.compute_txid(), 0);
+        hot.wallet
+            .apply_update(mempool_update(&funding, 1))
+            .unwrap();
+        assert!(hot.wallet.get_utxo(coin).is_some());
+
+        let (payment, _) = hot.build_payment(ScriptBuf::new_p2a(), 40_000).unwrap();
+        // The server redirects the payment; the signature no longer matches the outputs.
+        let mut forged = payment.clone();
+        forged.output[0].script_pubkey = ScriptBuf::new_op_return([0_u8; 4]);
+        for transaction in [&forged, &{
+            let mut unsigned = forged.clone();
+            unsigned.input[0].witness = bitcoin::Witness::new();
+            unsigned
+        }] {
+            hot.wallet
+                .apply_update(mempool_update(transaction, 2))
+                .unwrap();
+            hot.wallet.apply_unconfirmed_txs([(transaction.clone(), 2)]);
+            assert!(hot.wallet.get_utxo(coin).is_some());
+        }
+
+        // The phone's real, correctly signed payment is still accepted.
+        hot.wallet
+            .apply_update(mempool_update(&payment, 3))
+            .unwrap();
+        assert!(hot.wallet.get_utxo(coin).is_none());
+    }
+
+    #[test]
+    fn the_phones_own_anchor_child_is_recognized_before_it_confirms() {
+        let dir = tempfile::tempdir().unwrap();
+        initialize(dir.path()).unwrap();
+        let mut hot = HotWallet::open_or_create(dir.path()).unwrap();
+        let receive = hot.next_receive_address().unwrap().script_pubkey();
+        let funding = external_transaction(vec![pay(receive, 100_000)]);
+        let coin = OutPoint::new(funding.compute_txid(), 0);
+        hot.wallet.apply_unconfirmed_txs([(funding, 1)]);
+        let parent = external_transaction(vec![pay(ScriptBuf::new_p2a(), 240)]);
+        let child = hot
+            .build_anchor_child(&parent, 0, Amount::from_sat(1_000))
+            .unwrap();
+        assert!(
+            child
+                .input
+                .iter()
+                .any(|input| input.previous_output == coin)
+        );
+
+        // The next command reopens the wallet from disk and finds the child in the mempool.
+        drop(hot);
+        let mut hot = HotWallet::open_or_create(dir.path()).unwrap();
+        hot.wallet.apply_update(mempool_update(&child, 2)).unwrap();
+        assert!(
+            hot.wallet.get_utxo(coin).is_none(),
+            "coins the fee-bump child spends must not look available"
+        );
     }
 }
