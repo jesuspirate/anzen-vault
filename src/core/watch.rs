@@ -347,6 +347,8 @@ impl WatchTargets {
             SpendPath::PhoneRecovery,
             SpendPath::HwwRecovery,
             SpendPath::Heir,
+            SpendPath::PhoneYubikey,
+            SpendPath::HwwYubikey,
         ];
         paths.into_iter().find(|path| {
             let leaf = match pot {
@@ -1025,7 +1027,7 @@ mod tests {
     use crate::core::{
         chain::WatchedTransaction,
         keys::DeviceKeys,
-        policy::{SavingsPolicy, VaultPolicy},
+        policy::{PolicyKeys, SavingsPolicy, VaultPolicy},
     };
     use bitcoin::{
         Amount, BlockHash, Sequence, TxIn, TxOut, Witness, absolute::LockTime, key::Secp256k1,
@@ -1273,6 +1275,53 @@ mod tests {
         let events = apply_activity(&targets, &mut state, activity(vec![(tx, None)]));
         assert_eq!(events[0].level, Level::Alert);
         assert_eq!(events[0].title, "Vault coins moved in an unknown way");
+    }
+
+    #[test]
+    fn yubikey_pair_spends_name_the_two_keys_that_signed() {
+        let secp = Secp256k1::new();
+        let phone = DeviceKeys::generate(&secp).unwrap().vault_pubkey;
+        let hww = DeviceKeys::generate(&secp).unwrap().vault_pubkey;
+        let yubikey = DeviceKeys::generate(&secp).unwrap().vault_pubkey;
+        let keys = PolicyKeys {
+            yubikey: Some(yubikey),
+            ..PolicyKeys::new(phone, hww)
+        };
+        let mut f = fixture();
+        f.vault = VaultPolicy::build(&keys, Network::Regtest).unwrap();
+        f.savings = SavingsPolicy::build(&keys, UNLOCK, Network::Regtest).unwrap();
+        f.package.vault_descriptor = f.vault.descriptor_string();
+        f.package.savings_descriptors = vec![f.savings.descriptor_string()];
+        for (path, moved_with) in [
+            (
+                SpendPath::PhoneYubikey,
+                "coins moved with your phone and YubiKey",
+            ),
+            (
+                SpendPath::HwwYubikey,
+                "coins moved with your hardware wallet and YubiKey",
+            ),
+        ] {
+            for (script, leaf, pot) in [
+                (vault_script(&f), f.vault.leaf(path), "Vault"),
+                (
+                    f.savings.address.script_pubkey(),
+                    f.savings.leaf(path),
+                    "Savings until 2031-01-01",
+                ),
+            ] {
+                let (targets, mut state) = state_with(&f, vec![coin(1, &script, 50)]);
+                let tx = spend(
+                    &[coin(1, &script, 50).outpoint],
+                    Some(&leaf.unwrap().script),
+                    &[&ScriptBuf::new()],
+                );
+                let events = apply_activity(&targets, &mut state, activity(vec![(tx, Some(101))]));
+                assert_eq!(events.len(), 1, "{path:?}");
+                assert_eq!(events[0].level, Level::Notice);
+                assert_eq!(events[0].title, format!("{pot} {moved_with}"));
+            }
+        }
     }
 
     #[test]
